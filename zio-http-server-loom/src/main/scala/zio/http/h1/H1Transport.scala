@@ -43,6 +43,7 @@ import zio.http.{
   Routes,
   Scheme,
   Status,
+  Target,
   URL,
   Version,
 }
@@ -323,6 +324,12 @@ final class H1Transport[Ctx](
    * becomes the terminal 413 here (discarding the body, closing), exactly the
    * status the buffered path produced. `Expect: 100-continue` is applied by the
    * driver here, never by the codec.
+   *
+   * Routing reads the raw [[Target]] through the precompiled [[RouteTable]]
+   * before any `URL`/`Path` is built: a rejected head costs no URL parse, and a
+   * served request reuses the single lazily-parsed `Target.url` for the request
+   * model. `Target.parse` validates exactly like `URL.parse`, so an invalid
+   * target still fails as `400` before routing.
    */
   private def onHead(
     h1head: H1Head,
@@ -340,18 +347,31 @@ final class H1Transport[Ctx](
               // The codec guarantees exactly one non-empty Host per accepted
               // request (see H1Decoder.validateRequestHost).
               val hostHeader = h1head.headers.headerValues("Host").head
-              buildUrl(method, h1head.target, hostHeader) match {
-                case None      => reject(method, Status.BadRequest, BodyPolicy.Discard, close = true)
-                case Some(url) =>
-                  val headers = H1Transport.buildHeaders(h1head.headers)
-                  // Route on the pre-proxy URL: `applyProxyUrl` only rewrites scheme
-                  // and authority, never the path, and proxy resolution stays at
-                  // emission time so a rejected head never pays for it.
-                  val head    = RequestHead(method, url, headers, Version.`HTTP/1.1`)
-                  val routed  = dispatch.decideHead(head)
-                  val limited = applyBodyLimit(routed, h1head.framing)
-                  HeadOutcome(head, limited, sendContinue(h1head.framing, h1head.expectContinue, limited))
-              }
+              if (h1head.target == "*") {
+                // `*` is only meaningful for OPTIONS and routes at the root.
+                if (method == Method.OPTIONS) {
+                  val url  = applyHostAuthority(URL.fromPath(Path.root), hostHeader)
+                  val head = RequestHead(method, url, H1Transport.buildHeaders(h1head.headers), Version.`HTTP/1.1`)
+                  finishHead(head, dispatch.decideHead(head), h1head)
+                } else reject(method, Status.BadRequest, BodyPolicy.Discard, close = true)
+              } else
+                Target.parse(h1head.target) match {
+                  case Left(_)       => reject(method, Status.BadRequest, BodyPolicy.Discard, close = true)
+                  case Right(target) =>
+                    dispatch.decideTarget(method, target) match {
+                      case HeadDecision.Serve(route, vars, policy)      =>
+                        // Route on the pre-proxy URL: `applyProxyUrl` only rewrites
+                        // scheme and authority, never the path, and proxy resolution
+                        // stays at emission time so a rejected head never pays for it.
+                        val url  = urlOf(target, hostHeader)
+                        val head =
+                          RequestHead(method, url, H1Transport.buildHeaders(h1head.headers), Version.`HTTP/1.1`)
+                        finishHead(head, HeadDecision.Serve(route, vars, policy), h1head)
+                      case HeadDecision.Reject(response, policy, close) =>
+                        val head = RequestHead(method, URL.fromPath(Path.root), Headers.empty, Version.`HTTP/1.1`)
+                        finishHead(head, HeadDecision.Reject(response, policy, close), h1head)
+                    }
+                }
           }
       catch {
         case NonFatal(e) =>
@@ -371,6 +391,15 @@ final class H1Transport[Ctx](
       case HeadDecision.Serve(_, _, policy)  => policy
       case HeadDecision.Reject(_, policy, _) => policy
     }
+  }
+
+  /**
+   * Applies the body-size limit and the interim-`100` decision to a routed
+   * head.
+   */
+  private def finishHead(head: RequestHead, decision: HeadDecision[Ctx], h1head: H1Head): HeadOutcome = {
+    val limited = applyBodyLimit(decision, h1head.framing)
+    HeadOutcome(head, limited, sendContinue(h1head.framing, h1head.expectContinue, limited))
   }
 
   private def reject(
@@ -487,19 +516,14 @@ final class H1Transport[Ctx](
    * target keeps its own scheme and authority (the codec already proved it
    * agrees with `Host`). A trusted `X-Forwarded-Proto`/`-Host` still overrides
    * downstream via `dispatch.applyProxyUrl`, exactly like H2.
+   *
+   * `Target.url` is the same lazily-parsed `URL.parse` result the old code
+   * built eagerly, cached on the target and shared with route variable
+   * decoding.
    */
-  private def buildUrl(method: Method, target: String, hostHeader: String): Option[URL] =
-    if (target == "*") {
-      if (method == Method.OPTIONS) Some(applyHostAuthority(URL.fromPath(Path.root), hostHeader))
-      else None
-    } else {
-      URL.parse(target) match {
-        case Right(url) =>
-          if (isAbsoluteForm(target)) Some(url)
-          else Some(applyHostAuthority(url, hostHeader))
-        case Left(_)    => None
-      }
-    }
+  private def urlOf(target: Target, hostHeader: String): URL =
+    if (isAbsoluteForm(target.raw)) target.url
+    else applyHostAuthority(target.url, hostHeader)
 
   /**
    * The codec's absolute-form discriminator: an `http://` / `https://` prefix.

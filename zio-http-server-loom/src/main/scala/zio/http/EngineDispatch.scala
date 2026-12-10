@@ -29,6 +29,9 @@ private[http] final class EngineDispatch[Ctx](
 
   private val routeTree: RouteTree[Route[Ctx]] = EngineDispatch.buildRouteTree(routes)
 
+  /** Routes compiled once at boot for the raw-target head path. */
+  private val routeTable: RouteTable[Ctx] = RouteTable(routes)
+
   private val requestCounter = metric.counter("http.requests.total")
   private val logger         =
     LoggerProvider.builder.addLogRecordProcessor(new ConsoleLogRecordProcessor).build().get("zio.http.EngineDispatch")
@@ -55,9 +58,29 @@ private[http] final class EngineDispatch[Ctx](
    * decoded variables; `Left` is the terminal response (today: 404).
    */
   def decideHead(head: RequestHead): HeadDecision[Ctx] =
-    routeTree.get(head.method, head.url.path).toOption match {
+    decidePath(head.method, head.url.path)
+
+  /**
+   * Resolves the route and path variables from the raw request target, before a
+   * `URL` or `Path` is built. The precompiled [[RouteTable]] serves the request
+   * from `Target.segmentCount` / `Target.segment`; only a matched route (and
+   * the differential `RouteTree` fallback for a pattern shape the table cannot
+   * compile) builds a `Path` to decode variables.
+   */
+  def decideTarget(method: Method, target: Target): HeadDecision[Ctx] =
+    routeTable.matchTarget(method, target) match {
+      case RouteTable.Result.Hit(route, vars) =>
+        // SAFETY: `matchTarget` builds every `Hit` from this table's
+        // `Route[Ctx]` values; the extractor only loses the type argument.
+        HeadDecision.Serve(route.asInstanceOf[Route[Ctx]], vars, BodyPolicy.Buffer)
+      case RouteTable.Result.Miss     => HeadDecision.Reject(Response.notFound, BodyPolicy.Discard, close = false)
+      case RouteTable.Result.Fallback => decidePath(method, target.path)
+    }
+
+  private def decidePath(method: Method, path: Path): HeadDecision[Ctx] =
+    routeTree.get(method, path).toOption match {
       case Some(route) =>
-        route.pattern.decode(head.method, head.url.path) match {
+        route.pattern.decode(method, path) match {
           case Right(vars) => HeadDecision.Serve(route, vars, BodyPolicy.Buffer)
           case Left(_)     => HeadDecision.Reject(Response.notFound, BodyPolicy.Discard, close = false)
         }
