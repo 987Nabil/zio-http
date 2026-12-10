@@ -30,6 +30,11 @@ Supported shapes in v4 include:
   - Halt
   - Request => Response | Halt
   - () => Response | Halt
+  - zio.http.body.TypedRequest[HasBody] => zio.http.body.BodyResult
+  - zio.http.body.TypedRequest[Bodyless] => Response | Halt
+
+The two TypedRequest shapes come from zio-http-server-loom's body API: they
+require a framed body / no body respectively and enforce drain-or-discard.
 """)
 trait ToHandler[H] {
   type Ctx
